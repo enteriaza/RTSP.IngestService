@@ -16,8 +16,17 @@
 // first failure is recorded and stops further claims; the encoding thread rethrows it after every helper has left, so
 // no helper touches the picture, its references or the records once the encoding thread returns. Nothing is
 // allocated per picture.
+//
+// Helpers join in one of two ways. A Stage 2 helper set (H264WavefrontHelpers) calls Help, which stays for the whole
+// picture. A pool scheduler (H264WavefrontScheduler) attaches through IH264WavefrontSchedulerJob: TryAttach validates
+// the slot incarnation the job is bound to and the picture generation only after taking an attachment count (which
+// Close waits for, so the picture cannot end or be replaced in between), then takes the lowest free worker index up
+// to the cap; RunUnit claims one band, code row or open deblock row through the same per-unit code the passes use, and
+// never waits for a phase the encoding thread opens (deblocking); Detach frees the index, after which the helper holds
+// nothing of the picture. A helper may leave and rejoin the same picture.
 
 using System.Diagnostics;
+using System.Numerics;
 using System.Runtime.ExceptionServices;
 
 namespace RTSP.IngestService.Media.Codecs.Video.H264.Encoder;
@@ -60,7 +69,7 @@ internal struct H264WavefrontWorkerStatistics
 }
 
 /// <summary>The wavefront state of one encoder, reused for every picture.</summary>
-internal sealed class H264WavefrontJob
+internal sealed class H264WavefrontJob : IH264WavefrontSchedulerJob
 {
     /// <summary>The state bit that refuses new attachments.</summary>
     private const int Closed = 1 << 30;
@@ -161,6 +170,15 @@ internal sealed class H264WavefrontJob
     /// <summary>The first failure, or null.</summary>
     private Exception? _error;
 
+    /// <summary>The scheduler slot incarnation the job is bound to, or 0.</summary>
+    private int _version;
+
+    /// <summary>The generation of the current picture, incremented by <see cref="Begin"/>.</summary>
+    private long _generation;
+
+    /// <summary>The worker indices held by scheduler attachments, one bit each.</summary>
+    private long _workers;
+
     /// <summary>Initializes a new instance of the <see cref="H264WavefrontJob"/> class.</summary>
     /// <param name="layout">The sequence layout.</param>
     /// <param name="halfSamples">The half-sample planes.</param>
@@ -168,7 +186,21 @@ internal sealed class H264WavefrontJob
     /// <param name="contexts">One macroblock context per worker, each with band sums.</param>
     /// <param name="helpers">The helpers the job is published to.</param>
     public H264WavefrontJob(H264SequenceLayout layout, H264HalfSamplePlanes halfSamples, H264MacroblockRecords records, H264MacroblockContext[] contexts, H264WavefrontHelpers helpers)
+        : this(layout, halfSamples, records, contexts, helpers.DependencyLag, helpers.Probe)
     {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="H264WavefrontJob"/> class.</summary>
+    /// <param name="layout">The sequence layout.</param>
+    /// <param name="halfSamples">The half-sample planes.</param>
+    /// <param name="records">The records, with one payload per context.</param>
+    /// <param name="contexts">One macroblock context per worker, each with band sums; at most 64.</param>
+    /// <param name="dependencyLag">The macroblock lag of a row behind the row above: 2 is the H.264 dependency; smaller values exist only so tests can prove they detect a violation.</param>
+    /// <param name="probe">An optional test probe.</param>
+    public H264WavefrontJob(H264SequenceLayout layout, H264HalfSamplePlanes halfSamples, H264MacroblockRecords records, H264MacroblockContext[] contexts, int dependencyLag, H264WavefrontProbe? probe)
+    {
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(contexts.Length, 64);
+        ArgumentOutOfRangeException.ThrowIfLessThan(dependencyLag, 1);
         _halfSamples = halfSamples;
         _records = records;
         _contexts = contexts;
@@ -180,12 +212,62 @@ internal sealed class H264WavefrontJob
         _rowEnd = new long[_rows];
         _rowWorker = new byte[_rows];
         _statistics = new H264WavefrontWorkerStatistics[contexts.Length];
-        _lag = helpers.DependencyLag;
-        _probe = helpers.Probe;
+        _lag = dependencyLag;
+        _probe = probe;
     }
 
     /// <summary>Gets when the last picture started, in Stopwatch ticks.</summary>
     public long Started => _started;
+
+    /// <summary>Gets the scheduler slot incarnation the job is bound to, or 0.</summary>
+    public int Version => Volatile.Read(ref _version);
+
+    /// <summary>Gets the generation of the current or last picture; 0 before the first.</summary>
+    public long Generation => Volatile.Read(ref _generation);
+
+    /// <summary>Gets the helpers attached now.</summary>
+    public int Attached => Volatile.Read(ref _state) & ~Closed;
+
+    /// <summary>Gets whether the job is between pictures: closed with no helper attached.</summary>
+    public bool IsBetweenPictures => Volatile.Read(ref _state) == Closed;
+
+    /// <summary>Gets whether a unit can be claimed now: a band, a code row (which waits only for work in progress), or an open deblock row.</summary>
+    /// <remarks>
+    /// Read under the scheduler lock: only volatile reads of the job's own counters, so it never blocks, allocates,
+    /// throws or takes a lock. A read racing the encoding thread's next <see cref="Begin"/> may mix two pictures'
+    /// counters; the answer is then only a stale hint, and attachment itself is validated by <see cref="TryAttach"/>.
+    /// </remarks>
+    public bool HasClaimableWork
+    {
+        get
+        {
+            if ((Volatile.Read(ref _state) & Closed) != 0 || Volatile.Read(ref _abort) != 0)
+            {
+                return false;
+            }
+
+            if (Volatile.Read(ref _nextRow) < _rows || (Volatile.Read(ref _prepared) == 0 && Volatile.Read(ref _nextBand) < Volatile.Read(ref _bands)))
+            {
+                return true;
+            }
+
+            return Volatile.Read(ref _deblockOpen) != 0 && Volatile.Read(ref _nextDeblockRow) < _rows;
+        }
+    }
+
+    /// <summary>Gets whether the open picture has every code row claimed and its deblocking not yet opened: deblock rows an attached helper can expect without a scheduler decision.</summary>
+    /// <remarks>
+    /// Read by an attached scheduler helper outside the lock, never as an allocator input: only volatile reads, so it
+    /// never blocks, allocates, throws or writes. While a helper is attached the picture cannot be replaced (Close
+    /// waits for it), and each input changes at most once within a picture, so a helper polling it observes deblocking
+    /// opening, an abandonment, cancellation or Close.
+    /// </remarks>
+    public bool IsDeblockingPending =>
+        (Volatile.Read(ref _state) & Closed) == 0
+        && Volatile.Read(ref _abort) == 0
+        && !_token.IsCancellationRequested
+        && Volatile.Read(ref _nextRow) >= _rows
+        && Volatile.Read(ref _deblockOpen) == 0;
 
     /// <summary>Gets the half-sample bands of the last picture.</summary>
     public int Bands => _bands;
@@ -213,6 +295,7 @@ internal sealed class H264WavefrontJob
     public void Begin(H264EncoderPicture picture, H264EncoderPicture? reference, ReadOnlySpan<int> slices, CancellationToken cancellationToken)
     {
         _started = Stopwatch.GetTimestamp();
+        Volatile.Write(ref _generation, _generation + 1);
         _picture = picture;
         _token = cancellationToken;
         for (var s = 0; s < slices.Length - 1; s++)
@@ -246,6 +329,196 @@ internal sealed class H264WavefrontJob
 
     /// <summary>Admits helpers; every field <see cref="Begin"/> set is published to them first.</summary>
     public void Open() => Volatile.Write(ref _state, 0);
+
+    /// <summary>Binds the job to a scheduler slot incarnation, between pictures; scheduler attachments must name it.</summary>
+    /// <param name="version">The slot version returned at registration.</param>
+    public void Bind(int version)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(version);
+        ThrowIfInPicture();
+        Volatile.Write(ref _version, version);
+    }
+
+    /// <summary>Unbinds the job from its slot incarnation, between pictures; every later scheduler attachment is refused.</summary>
+    public void Unbind()
+    {
+        ThrowIfInPicture();
+        Volatile.Write(ref _version, 0);
+    }
+
+    /// <summary>Attaches a scheduler helper if the picture is open, the slot incarnation and generation are the job's, and fewer than the cap are attached.</summary>
+    /// <param name="version">The slot incarnation named by the grant.</param>
+    /// <param name="generation">The picture generation named by the grant.</param>
+    /// <param name="cap">The most helpers the slot may hold; also bounded by the job's helper contexts.</param>
+    /// <param name="worker">The worker index taken, 1 to the cap, when attached.</param>
+    /// <returns>Whether the helper attached; a refusal touched no picture state.</returns>
+    public bool TryAttach(int version, long generation, int cap, out int worker)
+    {
+        worker = 0;
+        var limit = Math.Min(cap, _contexts.Length - 1);
+        var state = Volatile.Read(ref _state);
+        while (true)
+        {
+            if ((state & Closed) != 0 || state >= limit)
+            {
+                return false;
+            }
+
+            var seen = Interlocked.CompareExchange(ref _state, state + 1, state);
+            if (seen == state)
+            {
+                break;
+            }
+
+            state = seen;
+        }
+
+        // The count taken above holds Close, so the picture cannot end or be replaced before Release: the identity read
+        // now is the open picture's.
+        if (version == 0 || version != Volatile.Read(ref _version) || generation != Volatile.Read(ref _generation))
+        {
+            Interlocked.Decrement(ref _state);
+            return false;
+        }
+
+        // Every holder of an index holds a count first and releases it last, so with this count at most limit - 1 other
+        // indices are taken.
+        var range = ((1L << limit) - 1) << 1;
+        var mask = Volatile.Read(ref _workers);
+        int index;
+        while (true)
+        {
+            var free = ~mask & range;
+            if (free == 0)
+            {
+                Interlocked.Decrement(ref _state);
+                return false;
+            }
+
+            index = BitOperations.TrailingZeroCount(free);
+            var seen = Interlocked.CompareExchange(ref _workers, mask | (1L << index), mask);
+            if (seen == mask)
+            {
+                break;
+            }
+
+            mask = seen;
+        }
+
+        ref var statistics = ref _statistics[index];
+        if (statistics.Attached == 0)
+        {
+            statistics.Attached = Stopwatch.GetTimestamp();
+        }
+
+        worker = index;
+        if (_probe is { } probe)
+        {
+            try
+            {
+                probe(H264WavefrontPoint.HelperAttach, index, -1, -1);
+            }
+            catch (Exception e)
+            {
+                Fail(e);
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>Claims and executes one unit as an attached scheduler helper: a band, else a code row, else an open deblock row.</summary>
+    /// <param name="worker">The worker index from <see cref="TryAttach"/>.</param>
+    /// <returns>The row width for a completed code row, 0 for any other unit, or -1 if no unit was claimable.</returns>
+    /// <exception cref="InvalidOperationException">The worker is not attached (a scheduler fault).</exception>
+    public int RunUnit(int worker)
+    {
+        ThrowIfNotAttached(worker);
+        ref var statistics = ref _statistics[worker];
+        if (Volatile.Read(ref _abort) != 0)
+        {
+            return -1;
+        }
+
+        if (_token.IsCancellationRequested)
+        {
+            Volatile.Write(ref _abort, 1);
+            return -1;
+        }
+
+        long started;
+        if (Volatile.Read(ref _prepared) == 0)
+        {
+            started = Stopwatch.GetTimestamp();
+            if (Volatile.Read(ref _nextBand) < _bands)
+            {
+                var band = Interlocked.Increment(ref _nextBand) - 1;
+                if (band < _bands)
+                {
+                    PrepareBand(worker, band, ref statistics);
+                    statistics.PrepareTicks += Stopwatch.GetTimestamp() - started;
+                    return 0;
+                }
+            }
+
+            // Every band is claimed: rows wait only for bands already in progress, as the encoding thread's do.
+            var ready = Wait(ref _prepared, 1, ref statistics.PrepareWaitTicks);
+            statistics.PrepareTicks += Stopwatch.GetTimestamp() - started;
+            if (!ready)
+            {
+                return -1;
+            }
+        }
+
+        if (Volatile.Read(ref _nextRow) < _rows)
+        {
+            var row = Interlocked.Increment(ref _nextRow) - 1;
+            if (row < _rows)
+            {
+                started = Stopwatch.GetTimestamp();
+                var coded = CodeRow(worker, row, ref statistics);
+                statistics.CodeTicks += Stopwatch.GetTimestamp() - started;
+                return coded ? _width : 0;
+            }
+        }
+
+        if (Volatile.Read(ref _deblockOpen) != 0 && Volatile.Read(ref _nextDeblockRow) < _rows)
+        {
+            var row = Interlocked.Increment(ref _nextDeblockRow) - 1;
+            if (row < _rows)
+            {
+                Span<int> bs = stackalloc int[16];
+                started = Stopwatch.GetTimestamp();
+                _ = DeblockRow(worker, row, _picture!, bs, ref statistics);
+                statistics.DeblockTicks += Stopwatch.GetTimestamp() - started;
+                return 0;
+            }
+        }
+
+        return -1;
+    }
+
+    /// <summary>Detaches a scheduler helper; it holds nothing of the picture afterwards.</summary>
+    /// <param name="worker">The worker index from <see cref="TryAttach"/>.</param>
+    /// <exception cref="InvalidOperationException">The worker is not attached (a scheduler fault); nothing changes.</exception>
+    public void Detach(int worker)
+    {
+        ThrowIfNotAttached(worker);
+        _statistics[worker].Left = Stopwatch.GetTimestamp();
+        try
+        {
+            _probe?.Invoke(H264WavefrontPoint.HelperLeave, worker, -1, -1);
+        }
+        catch (Exception e)
+        {
+            Fail(e);
+        }
+        finally
+        {
+            Interlocked.And(ref _workers, ~(1L << worker));
+            Interlocked.Decrement(ref _state);
+        }
+    }
 
     /// <summary>Refuses new helpers and waits until every attached helper has left.</summary>
     public void Close()
@@ -374,7 +647,6 @@ internal sealed class H264WavefrontJob
     {
         ref var statistics = ref _statistics[worker];
         var started = Stopwatch.GetTimestamp();
-        var sums = _contexts[worker].BandSums;
         while (Volatile.Read(ref _abort) == 0)
         {
             var band = Interlocked.Increment(ref _nextBand) - 1;
@@ -383,20 +655,29 @@ internal sealed class H264WavefrontJob
                 break;
             }
 
-            _probe?.Invoke(H264WavefrontPoint.BandClaim, worker, band, -1);
-            var first = band * _bandRows;
-            _halfSamples.PrepareRows(_reference!.Luma, first, Math.Min(first + _bandRows, _rows * 16), sums);
-            statistics.Bands++;
-            if (Interlocked.Increment(ref _bandsDone) == _bands)
-            {
-                _halfSamples.Complete(_reference);
-                Volatile.Write(ref _prepared, 1);
-            }
+            PrepareBand(worker, band, ref statistics);
         }
 
         var ready = Wait(ref _prepared, 1, ref statistics.PrepareWaitTicks);
         statistics.PrepareTicks = Stopwatch.GetTimestamp() - started;
         return ready;
+    }
+
+    /// <summary>Computes one claimed half-sample band; the last band to finish completes the planes.</summary>
+    /// <param name="worker">The worker.</param>
+    /// <param name="band">The band.</param>
+    /// <param name="statistics">The worker's statistics.</param>
+    private void PrepareBand(int worker, int band, ref H264WavefrontWorkerStatistics statistics)
+    {
+        _probe?.Invoke(H264WavefrontPoint.BandClaim, worker, band, -1);
+        var first = band * _bandRows;
+        _halfSamples.PrepareRows(_reference!.Luma, first, Math.Min(first + _bandRows, _rows * 16), _contexts[worker].BandSums);
+        statistics.Bands++;
+        if (Interlocked.Increment(ref _bandsDone) == _bands)
+        {
+            _halfSamples.Complete(_reference);
+            Volatile.Write(ref _prepared, 1);
+        }
     }
 
     /// <summary>Runs the half-sample pass, then codes claimed rows until none is left.</summary>
@@ -422,7 +703,6 @@ internal sealed class H264WavefrontJob
     /// <returns>Whether the worker ran out of rows.</returns>
     private bool CodeRows(int worker, ref H264WavefrontWorkerStatistics statistics)
     {
-        var context = _contexts[worker];
         while (Volatile.Read(ref _abort) == 0)
         {
             if (_token.IsCancellationRequested)
@@ -437,33 +717,48 @@ internal sealed class H264WavefrontJob
                 return true;
             }
 
-            _probe?.Invoke(H264WavefrontPoint.RowClaim, worker, row, -1);
-            context.BeginSlice(_rowSlice[row]);
-            _probe?.Invoke(H264WavefrontPoint.RowStart, worker, row, 0);
-            ref var published = ref _coded[row * Stride];
-            var first = row * _width;
-            for (var x = 0; x < _width; x++)
+            if (!CodeRow(worker, row, ref statistics))
             {
-                if (Volatile.Read(ref _abort) != 0 || (row > 0 && !Wait(ref _coded[(row - 1) * Stride], Math.Min(x + _lag, _width), ref statistics.CodeWaitTicks)))
-                {
-                    return false;
-                }
-
-                _probe?.Invoke(H264WavefrontPoint.MacroblockStart, worker, row, x);
-                context.Encode(first + x, _records);
-                _probe?.Invoke(H264WavefrontPoint.MacroblockComplete, worker, row, x);
-                Volatile.Write(ref published, x + 1);
-                _probe?.Invoke(H264WavefrontPoint.ProgressPublished, worker, row, x);
+                return false;
             }
-
-            _rowEnd[row] = Stopwatch.GetTimestamp();
-            _rowWorker[row] = (byte)worker;
-            statistics.Rows++;
-            Interlocked.Increment(ref _rowsDone);
-            _probe?.Invoke(H264WavefrontPoint.RowComplete, worker, row, -1);
         }
 
         return false;
+    }
+
+    /// <summary>Codes one claimed macroblock row, each macroblock after its dependencies in the row above.</summary>
+    /// <param name="worker">The worker.</param>
+    /// <param name="row">The row.</param>
+    /// <param name="statistics">The worker's statistics.</param>
+    /// <returns>Whether the row is coded; false when the picture was abandoned.</returns>
+    private bool CodeRow(int worker, int row, ref H264WavefrontWorkerStatistics statistics)
+    {
+        var context = _contexts[worker];
+        _probe?.Invoke(H264WavefrontPoint.RowClaim, worker, row, -1);
+        context.BeginSlice(_rowSlice[row]);
+        _probe?.Invoke(H264WavefrontPoint.RowStart, worker, row, 0);
+        ref var published = ref _coded[row * Stride];
+        var first = row * _width;
+        for (var x = 0; x < _width; x++)
+        {
+            if (Volatile.Read(ref _abort) != 0 || (row > 0 && !Wait(ref _coded[(row - 1) * Stride], Math.Min(x + _lag, _width), ref statistics.CodeWaitTicks)))
+            {
+                return false;
+            }
+
+            _probe?.Invoke(H264WavefrontPoint.MacroblockStart, worker, row, x);
+            context.Encode(first + x, _records);
+            _probe?.Invoke(H264WavefrontPoint.MacroblockComplete, worker, row, x);
+            Volatile.Write(ref published, x + 1);
+            _probe?.Invoke(H264WavefrontPoint.ProgressPublished, worker, row, x);
+        }
+
+        _rowEnd[row] = Stopwatch.GetTimestamp();
+        _rowWorker[row] = (byte)worker;
+        statistics.Rows++;
+        Interlocked.Increment(ref _rowsDone);
+        _probe?.Invoke(H264WavefrontPoint.RowComplete, worker, row, -1);
+        return true;
     }
 
     /// <summary>Deblocks claimed rows until none is left.</summary>
@@ -491,33 +786,61 @@ internal sealed class H264WavefrontJob
                 break;
             }
 
-            ref var published = ref _deblocked[row * Stride];
-            var aborted = false;
-            for (var x = 0; x < _width; x++)
-            {
-                if (Volatile.Read(ref _abort) != 0 || (row > 0 && !Wait(ref _deblocked[(row - 1) * Stride], Math.Min(x + _lag, _width), ref statistics.DeblockWaitTicks)))
-                {
-                    aborted = true;
-                    break;
-                }
-
-                _probe?.Invoke(H264WavefrontPoint.DeblockStart, worker, row, x);
-                H264EncoderDeblocking.FilterMacroblock(picture, x, row, bs);
-                _probe?.Invoke(H264WavefrontPoint.DeblockComplete, worker, row, x);
-                Volatile.Write(ref published, x + 1);
-            }
-
-            if (aborted)
+            if (!DeblockRow(worker, row, picture, bs, ref statistics))
             {
                 break;
             }
-
-            statistics.DeblockRows++;
-            Interlocked.Increment(ref _deblockRowsDone);
         }
 
         statistics.DeblockTicks = Stopwatch.GetTimestamp() - started;
         return done;
+    }
+
+    /// <summary>Deblocks one claimed row, each macroblock after its dependencies in the row above.</summary>
+    /// <param name="worker">The worker.</param>
+    /// <param name="row">The row.</param>
+    /// <param name="picture">The picture.</param>
+    /// <param name="bs">Boundary-strength scratch.</param>
+    /// <param name="statistics">The worker's statistics.</param>
+    /// <returns>Whether the row is deblocked; false when the picture was abandoned.</returns>
+    private bool DeblockRow(int worker, int row, H264EncoderPicture picture, Span<int> bs, ref H264WavefrontWorkerStatistics statistics)
+    {
+        ref var published = ref _deblocked[row * Stride];
+        for (var x = 0; x < _width; x++)
+        {
+            if (Volatile.Read(ref _abort) != 0 || (row > 0 && !Wait(ref _deblocked[(row - 1) * Stride], Math.Min(x + _lag, _width), ref statistics.DeblockWaitTicks)))
+            {
+                return false;
+            }
+
+            _probe?.Invoke(H264WavefrontPoint.DeblockStart, worker, row, x);
+            H264EncoderDeblocking.FilterMacroblock(picture, x, row, bs);
+            _probe?.Invoke(H264WavefrontPoint.DeblockComplete, worker, row, x);
+            Volatile.Write(ref published, x + 1);
+        }
+
+        statistics.DeblockRows++;
+        Interlocked.Increment(ref _deblockRowsDone);
+        return true;
+    }
+
+    /// <summary>Throws unless a scheduler helper holds the worker index.</summary>
+    /// <param name="worker">The worker index.</param>
+    private void ThrowIfNotAttached(int worker)
+    {
+        if (worker < 1 || worker >= _contexts.Length || (Volatile.Read(ref _workers) & (1L << worker)) == 0)
+        {
+            throw new InvalidOperationException($"Wavefront worker {worker} is not attached.");
+        }
+    }
+
+    /// <summary>Throws unless the job is between pictures: closed with no helper attached.</summary>
+    private void ThrowIfInPicture()
+    {
+        if (!IsBetweenPictures)
+        {
+            throw new InvalidOperationException("The wavefront job is in a picture.");
+        }
     }
 
     /// <summary>Spins until a counter reaches a value, unless the picture is abandoned or cancelled.</summary>

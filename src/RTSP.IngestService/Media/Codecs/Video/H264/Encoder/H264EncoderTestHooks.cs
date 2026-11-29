@@ -2,8 +2,8 @@
 // management and slice handling can be checked against FFmpeg on streams no production encoder writes: POC types 0
 // and 1, frame_num gaps, non-reference pictures, long-term references and memory management operations, list
 // modification, forced I_PCM, arbitrary slice order and redundant slices; and lend the encoder wavefront helper
-// threads for parallelism tests and benchmarks. They are internal, reachable from no configuration, and never set by
-// production code.
+// threads for parallelism tests and benchmarks, or observe a scheduler-served wavefront. They are internal, reachable
+// from no configuration, and never set by production code.
 
 namespace RTSP.IngestService.Media.Codecs.Video.H264.Encoder;
 
@@ -61,4 +61,10 @@ internal sealed class H264EncoderTestHooks
 
     /// <summary>Gets helper threads that code each picture as a row wavefront with the encoding thread; the caller owns and disposes them.</summary>
     public H264WavefrontHelpers? Wavefront { get; init; }
+
+    /// <summary>Gets a probe observing every wavefront point of a picture served by the pool scheduler (<see cref="H264EncoderParallelism"/>); null for none.</summary>
+    public H264WavefrontProbe? WavefrontProbe { get; init; }
+
+    /// <summary>Gets the macroblock lag of a row behind the row above in a picture served by the pool scheduler: 2 is the H.264 dependency; smaller values exist only so tests can prove they detect a violation.</summary>
+    public int WavefrontDependencyLag { get; init; } = 2;
 }

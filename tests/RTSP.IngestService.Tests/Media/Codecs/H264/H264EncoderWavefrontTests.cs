@@ -633,12 +633,12 @@ public sealed class H264EncoderWavefrontTests
 
     /// <summary>The injected failure.</summary>
     /// <param name="message">The message.</param>
-    private sealed class InjectedException(string message) : Exception(message);
+    internal sealed class InjectedException(string message) : Exception(message);
 
     /// <summary>Seeded delays and yields per worker: random, or a deterministic pattern of the position.</summary>
     /// <param name="seed">The seed.</param>
     /// <param name="random">Whether to draw delays at random.</param>
-    private sealed class Perturbation(int seed, bool random)
+    internal sealed class Perturbation(int seed, bool random)
     {
         /// <summary>One generator per worker; each is used by its worker's thread only.</summary>
         private readonly Random[] _random = [.. Enumerable.Range(0, H264WavefrontHelpers.MaxCount + 1).Select(w => new Random((seed * 1000) + w))];
@@ -689,7 +689,7 @@ public sealed class H264EncoderWavefrontTests
     }
 
     /// <summary>Tracks every macroblock of the current picture through both passes and records illegal execution.</summary>
-    private sealed class WavefrontShadow
+    internal sealed class WavefrontShadow
     {
         /// <summary>The width in macroblocks.</summary>
         private readonly int _width;

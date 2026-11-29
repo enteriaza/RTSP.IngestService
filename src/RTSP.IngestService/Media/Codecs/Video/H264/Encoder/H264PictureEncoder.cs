@@ -2,9 +2,11 @@
 // through the macroblock context into per-macroblock records, serialises each slice (slice header (7.3.3), then
 // slice_data() from the records), then runs the deblocking filter over the finished reconstruction. A macroblock
 // whose coded size would exceed 3200 bits is replaced by I_PCM so every macroblock and therefore every picture has a
-// hard size bound. All scratch is per encoder; nothing is allocated per picture or macroblock. Given helper threads
-// (tests and benchmarks only), the same passes run as a row wavefront (H264WavefrontJob) with one context per worker;
-// the serialiser still writes every slice alone, in raster order, so the output is identical.
+// hard size bound. All scratch is per encoder; nothing is allocated per picture or macroblock. Given helper threads or
+// a pool scheduler (tests and benchmarks only), the same passes run as a row wavefront (H264WavefrontJob) with one
+// context per worker; the serialiser still writes every slice alone, in raster order, so the output is identical. With
+// a scheduler, each picture is published through the encoder's membership (H264WavefrontMembership) after it opens
+// and unpublished after every helper has left; the encoder owns the membership and its slot.
 
 using System.Diagnostics;
 
@@ -117,23 +119,36 @@ internal sealed class H264PictureEncoder
     /// <summary>The wavefront state; null for serial coding.</summary>
     private readonly H264WavefrontJob? _job;
 
+    /// <summary>The encoder's scheduler membership, through which pictures are published; null without a scheduler.</summary>
+    private readonly H264WavefrontMembership? _membership;
+
     /// <summary>Initializes a new instance of the <see cref="H264PictureEncoder"/> class.</summary>
     /// <param name="layout">The sequence layout.</param>
     /// <param name="searchRange">The motion search range.</param>
     /// <param name="maxPayloadBytes">The bound of the macroblock records' payload: the access-unit RBSP bound.</param>
     /// <param name="helpers">Helper threads for a row wavefront (tests and benchmarks); null or none selects serial coding.</param>
-    public H264PictureEncoder(H264SequenceLayout layout, int searchRange, int maxPayloadBytes, H264WavefrontHelpers? helpers = null)
+    /// <param name="membership">The encoder's scheduler membership, exclusive with <paramref name="helpers"/>; with <paramref name="cap"/> it selects a wavefront served by the pool scheduler. The encoder owns it and registers the job's slot.</param>
+    /// <param name="cap">The helper contexts of a scheduler-served wavefront: the slot cap.</param>
+    /// <param name="probe">A wavefront probe for a scheduler-served wavefront (tests only).</param>
+    /// <param name="dependencyLag">The dependency lag of a scheduler-served wavefront: 2, or smaller only so tests can prove they detect a violation.</param>
+    public H264PictureEncoder(H264SequenceLayout layout, int searchRange, int maxPayloadBytes, H264WavefrontHelpers? helpers = null, H264WavefrontMembership? membership = null, int cap = 0, H264WavefrontProbe? probe = null, int dependencyLag = 2)
     {
+        if (helpers is not null && membership is not null)
+        {
+            throw new ArgumentException("A picture encoder takes helper threads or a scheduler, not both.", nameof(membership));
+        }
+
         _layout = layout;
         _halfSamples = new H264HalfSamplePlanes(layout.WidthInMbs * 16, layout.HeightInMbs * 16);
-        if (helpers is null || helpers.Count == 0)
+        var count = membership is not null ? cap : helpers?.Count ?? 0;
+        if (count == 0)
         {
             _records = new H264MacroblockRecords(layout.Macroblocks, maxPayloadBytes);
             _context = new H264MacroblockContext(layout, searchRange, _halfSamples);
             return;
         }
 
-        var workers = 1 + helpers.Count;
+        var workers = 1 + count;
         _helpers = helpers;
         _records = new H264MacroblockRecords(layout.Macroblocks, maxPayloadBytes, workers);
         _contexts = new H264MacroblockContext[workers];
@@ -143,7 +158,14 @@ internal sealed class H264PictureEncoder
         }
 
         _context = _contexts[0];
-        _job = new H264WavefrontJob(layout, _halfSamples, _records, _contexts, helpers);
+        if (helpers is not null)
+        {
+            _job = new H264WavefrontJob(layout, _halfSamples, _records, _contexts, helpers);
+            return;
+        }
+
+        _job = new H264WavefrontJob(layout, _halfSamples, _records, _contexts, dependencyLag, probe);
+        _membership = membership;
     }
 
     /// <summary>Gets the pass durations of the last coded picture.</summary>
@@ -151,6 +173,9 @@ internal sealed class H264PictureEncoder
 
     /// <summary>Gets the wavefront state of the last coded picture, or null for serial coding.</summary>
     public H264WavefrontJob? Wavefront => _job;
+
+    /// <summary>Gets the helper contexts: 0 for serial coding.</summary>
+    public int HelperCount => _contexts is null ? 0 : _contexts.Length - 1;
 
     /// <summary>Returns the bytes the picture encoder holds beyond the planes: records, contexts and wavefront state.</summary>
     /// <param name="layout">The sequence layout.</param>
@@ -242,10 +267,11 @@ internal sealed class H264PictureEncoder
 
         job.Begin(picture, ref0, slices, cancellationToken);
         job.Open();
-        var published = _helpers!.TryPublish(job);
+        var published = false;
         long started = job.Started, coded = 0, serialised = 0, deblocked = 0;
         try
         {
+            published = _helpers?.TryPublish(job) ?? _membership!.Publish(job.Generation);
             if (job.Code())
             {
                 coded = Stopwatch.GetTimestamp();
@@ -267,8 +293,17 @@ internal sealed class H264PictureEncoder
             job.Close();
             if (published)
             {
-                _helpers.Withdraw(job);
+                if (_helpers is not null)
+                {
+                    _helpers.Withdraw(job);
+                }
+                else
+                {
+                    _membership!.Unpublish();
+                }
             }
+
+            _membership?.EndPicture();
         }
 
         job.Complete();

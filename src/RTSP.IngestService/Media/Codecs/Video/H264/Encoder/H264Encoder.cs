@@ -24,6 +24,9 @@ internal sealed class H264Encoder : IDisposable
     /// <summary>Test-only syntax controls, or null.</summary>
     private readonly H264EncoderTestHooks? _hooks;
 
+    /// <summary>The scheduler parameters, or null for serial coding (no scheduler is touched).</summary>
+    private readonly H264EncoderParallelism? _parallelism;
+
     /// <summary>The reference pictures, real and non-existing, in no particular order.</summary>
     private readonly List<H264EncoderPicture> _dpb = [];
 
@@ -105,15 +108,46 @@ internal sealed class H264Encoder : IDisposable
     /// <summary>Whether the encoder was disposed.</summary>
     private bool _disposed;
 
+    /// <summary>The scheduler membership, from the first configuration to Dispose; null without a scheduler.</summary>
+    private H264WavefrontMembership? _membership;
+
+    /// <summary>The helper-memory reservation of the current configuration, in bytes (stage 3d stub).</summary>
+    private long _helperReservation;
+
     /// <summary>Initializes a new instance of the <see cref="H264Encoder"/> class.</summary>
     /// <param name="options">The options; validated here.</param>
     /// <param name="hooks">Test-only syntax controls.</param>
     /// <exception cref="ArgumentException">The options are invalid.</exception>
     /// <exception cref="CodecException"><see cref="CodecErrorKind.Unsupported"/>: no H.264 level admits the configuration.</exception>
     public H264Encoder(H264EncoderOptions options, H264EncoderTestHooks? hooks = null)
+        : this(options, hooks, null)
     {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="H264Encoder"/> class that may code eligible pictures as a scheduler-served row wavefront.</summary>
+    /// <param name="options">The options; validated here.</param>
+    /// <param name="hooks">Test-only syntax controls; their helper threads exclude <paramref name="parallelism"/>.</param>
+    /// <param name="parallelism">The scheduler parameters, or null for serial coding; the encoder registers with the scheduler but never owns it.</param>
+    /// <exception cref="ArgumentException">The options are invalid, or test helper threads and a scheduler are both given.</exception>
+    /// <exception cref="CodecException"><see cref="CodecErrorKind.Unsupported"/>: no H.264 level admits the configuration.</exception>
+    internal H264Encoder(H264EncoderOptions options, H264EncoderTestHooks? hooks, H264EncoderParallelism? parallelism)
+    {
+        if (parallelism is not null && hooks?.Wavefront is not null)
+        {
+            throw new ArgumentException("An encoder takes test helper threads or a scheduler, not both.", nameof(parallelism));
+        }
+
         _hooks = hooks;
-        Configure(options);
+        _parallelism = parallelism;
+        try
+        {
+            Configure(options);
+        }
+        catch when (parallelism is not null)
+        {
+            LeaveScheduler();
+            throw;
+        }
     }
 
     /// <summary>Gets the options in effect.</summary>
@@ -140,16 +174,22 @@ internal sealed class H264Encoder : IDisposable
     /// <summary>Gets whether the encoder is faulted.</summary>
     public bool IsFaulted => _faulted;
 
-    /// <summary>Gets the bytes of reconstruction, motion-search, macroblock-record and (with test helpers) wavefront picture memory the encoder holds at most.</summary>
+    /// <summary>Gets the bytes of reconstruction, motion-search, macroblock-record and (when coding in parallel) wavefront picture memory the encoder holds at most.</summary>
     public long PictureBytes =>
         ((_options.MaxReferenceFrames + 1) * H264EncoderPicture.ByteCount(_layout.WidthInMbs, _layout.HeightInMbs)) + H264HalfSamplePlanes.ByteCount(_layout.WidthInMbs * 16, _layout.HeightInMbs * 16)
-        + H264PictureEncoder.ByteCount(_layout, MaxAccessUnitBytes, _hooks?.Wavefront?.Count ?? 0);
+        + H264PictureEncoder.ByteCount(_layout, MaxAccessUnitBytes, _coder.HelperCount);
 
     /// <summary>Gets the pass durations of the last coded attempt (tests and benchmarks).</summary>
     internal H264PictureTimings LastTimings => _coder.LastTimings;
 
-    /// <summary>Gets the wavefront state of the last coded attempt, or null without test helpers.</summary>
+    /// <summary>Gets the wavefront state of the last coded attempt, or null when coding serially.</summary>
     internal H264WavefrontJob? Wavefront => _coder.Wavefront;
+
+    /// <summary>Gets the scheduler membership, or null without a scheduler.</summary>
+    internal H264WavefrontMembership? WavefrontMembership => _membership;
+
+    /// <summary>Gets the helper-memory reservation of the current configuration in bytes: 0 unless it codes in parallel with a slot.</summary>
+    internal long HelperReservationBytes => _helperReservation;
 
     /// <summary>Gets the most bytes the RBSP buffer may grow to.</summary>
     public int MaxAccessUnitBytes { get; private set; }
@@ -256,6 +296,11 @@ internal sealed class H264Encoder : IDisposable
         }
 
         _disposed = true;
+        if (_parallelism is not null)
+        {
+            LeaveScheduler();
+        }
+
         ReleaseReferences();
         if (_last is { } last && !_free.Contains(last))
         {
@@ -334,7 +379,7 @@ internal sealed class H264Encoder : IDisposable
 
         _options = options;
         _layout = layout;
-        _coder = new H264PictureEncoder(layout, options.SearchRange, MaxAccessUnitBytes, _hooks?.Wavefront);
+        _coder = _parallelism is null ? new H264PictureEncoder(layout, options.SearchRange, MaxAccessUnitBytes, _hooks?.Wavefront) : BuildParallel(layout, options, _parallelism);
         _rate = new H264RateControl(options);
         _slices = new int[options.SlicesPerPicture + 1];
         for (var s = 0; s <= options.SlicesPerPicture; s++)
@@ -348,6 +393,60 @@ internal sealed class H264Encoder : IDisposable
         ConfigurationVersion++;
         _needIdr = true;
         _previous = null;
+    }
+
+    /// <summary>
+    /// Builds the picture encoder of a configuration with a scheduler (design §5.4, §10.6, reservation stubbed): the
+    /// previous configuration's slot and reservation are released first (between pictures); the owner registers on the
+    /// first configuration; an eligible layout reserves its helper bytes, builds the wavefront and registers its job's
+    /// slot. Without an owner registration, eligibility, reservation or slot the picture encoder is serial and holds
+    /// nothing, and the caller is never rejected.
+    /// </summary>
+    /// <param name="layout">The sequence layout.</param>
+    /// <param name="options">The options.</param>
+    /// <param name="parallelism">The scheduler parameters.</param>
+    /// <returns>The picture encoder.</returns>
+    private H264PictureEncoder BuildParallel(H264SequenceLayout layout, H264EncoderOptions options, H264EncoderParallelism parallelism)
+    {
+        if (_membership is { } previous)
+        {
+            _ = previous.ReleaseSlot();
+        }
+
+        H264HelperMemoryReservationStub.Release(_helperReservation);
+        _helperReservation = 0;
+        var membership = _membership ??= new H264WavefrontMembership(parallelism.Scheduler);
+        if (membership.State != H264WavefrontMembershipState.Owner || !parallelism.IsEligible(layout))
+        {
+            return new H264PictureEncoder(layout, options.SearchRange, MaxAccessUnitBytes);
+        }
+
+        var needed = H264EncoderParallelism.HelperBytes(layout, MaxAccessUnitBytes, parallelism.Cap);
+        if (!H264HelperMemoryReservationStub.TryAdjust(0, needed))
+        {
+            return new H264PictureEncoder(layout, options.SearchRange, MaxAccessUnitBytes);
+        }
+
+        _helperReservation = needed;
+
+        // The scheduler registers a slot for an existing job, so the wavefront is built first and dropped if no slot is free.
+        var coder = new H264PictureEncoder(layout, options.SearchRange, MaxAccessUnitBytes, null, membership, parallelism.Cap, _hooks?.WavefrontProbe, _hooks?.WavefrontDependencyLag ?? 2);
+        if (membership.TryRegisterSlot(coder.Wavefront!, parallelism.Cap))
+        {
+            return coder;
+        }
+
+        H264HelperMemoryReservationStub.Release(_helperReservation);
+        _helperReservation = 0;
+        return new H264PictureEncoder(layout, options.SearchRange, MaxAccessUnitBytes);
+    }
+
+    /// <summary>Leaves the scheduler in order (unpublish, release the slot, deregister the owner; inside a picture, when it ends) and releases the reservation.</summary>
+    private void LeaveScheduler()
+    {
+        _membership?.Dispose();
+        H264HelperMemoryReservationStub.Release(_helperReservation);
+        _helperReservation = 0;
     }
 
     /// <summary>Validates a frame and returns its timestamp in 1/90000.</summary>
